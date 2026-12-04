@@ -33,7 +33,7 @@ from . import push
 from . import archiving
 from . import probe
 
-APP_VERSION = "0.17.7"
+APP_VERSION = "0.17.8"
 log = logging.getLogger(__name__)
 _api_rate_lock = threading.Lock()
 _api_rate_windows = {}
@@ -466,11 +466,16 @@ def create_app(start_background=False):
     @login_required
     def web_fermentations():
         rows = read_rows("SELECT * FROM fermentations ORDER BY started_at DESC LIMIT 100", ())
-        storage = {item["id"]: item for item in archiving.session_storage(settings.database_path, settings.photo_dir)}
+        # Event rows are part of the existing session summary contract and power
+        # dashboard details. The expensive part is walking all photo files to
+        # calculate storage; defer that scan until the history view asks for it.
         for row in rows:
             row["events"] = read_rows(
                 "SELECT * FROM events WHERE fermentation_id=? ORDER BY occurred_at,id", (row["id"],))
-            row["storage"] = storage.get(row["id"])
+        if request.args.get("details") == "1":
+            storage = {item["id"]: item for item in archiving.session_storage(settings.database_path, settings.photo_dir)}
+            for row in rows:
+                row["storage"] = storage.get(row["id"])
         return jsonify({"items": rows, "active": next((row for row in rows if row["ended_at"] is None), None)})
 
     @app.get("/api/fermentations/<int:fermentation_id>/archive-preview")

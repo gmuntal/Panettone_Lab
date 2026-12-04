@@ -69,6 +69,39 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 302)
         self.assertEqual(self.client.get("/api/state").status_code, 401)
 
+    def test_long_fermentation_close_is_independent_of_history_photo_scan(self):
+        from app.database import add_photo, add_reading, connect, start_fermentation
+        session = start_fermentation({})
+        add_reading(26.4, 61.2)
+        add_photo("kept-original.jpg")
+        with connect() as db:
+            db.executemany("INSERT INTO photos(captured_at,filename,camera_ok,fermentation_id) VALUES(?,?,1,?)",
+                           [(f"2026-12-01T00:{minute // 60:02d}:{minute % 60:02d}+00:00",
+                             f"photo-{minute}.jpg", session["id"]) for minute in range(1200)])
+        self.client.post("/login", data={"username": "tester", "password": "correct-horse-battery-staple"})
+
+        # A finalization request must never invoke the slow storage walk used by
+        # the full history view, even when a session has thousands of photos.
+        with patch("app.main.archiving.session_storage", side_effect=AssertionError("photo scan on close")):
+            response = self.client.post(f"/api/fermentations/{session['id']}/end")
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNotNone(response.json["ended_at"])
+            summary = self.client.get("/api/fermentations")
+            self.assertEqual(summary.status_code, 200)
+            self.assertIsNone(summary.json["active"])
+            self.assertIn("fermentation_end", [event["event_type"] for event in summary.json["items"][0]["events"]])
+            self.assertNotIn("storage", summary.json["items"][0])
+
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM photos WHERE fermentation_id=?", (session["id"],)).fetchone()[0], 1201)
+            self.assertEqual(db.execute("SELECT count(*) FROM readings WHERE fermentation_id=?", (session["id"],)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE fermentation_id=? AND event_type='fermentation_end'", (session["id"],)).fetchone()[0], 1)
+
+        with patch("app.main.archiving.session_storage", return_value=[]):
+            full = self.client.get("/api/fermentations?details=1")
+        self.assertIn("events", full.json["items"][0])
+        self.assertIn("storage", full.json["items"][0])
+
     def test_login_opens_dashboard_and_api(self):
         response = self.client.post("/login", data={"username": "tester", "password": "correct-horse-battery-staple"})
         self.assertEqual(response.status_code, 302)

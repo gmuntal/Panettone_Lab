@@ -14,6 +14,7 @@ let simpleGrowthRequest = 0;
 let simpleGrowthState = null;
 let fermenterHistoryCache = {readings:[],actions:[]};
 let fermentationsCache = [];
+let fermentationRequestSequence = 0;
 let readingsCache = [];
 let chartAmbientRows = [];
 let chartProbeRows = [];
@@ -126,10 +127,12 @@ function formPayload(form) {
   return Object.fromEntries([...new FormData(form)].filter(([,value])=>value!==''));
 }
 
-async function refreshFermentation(sequence=null) {
+async function refreshFermentation(sequence=null,details=false) {
+  details=details||location.hash==='#fermentations';
+  const fermentationRequest=++fermentationRequestSequence;
   const previousActiveId=activeFermentation?.id??null;
-  const data=await json('/api/fermentations');
-  if(sequence!==null&&sequence!==refreshSequence)return data;
+  const data=await json(`/api/fermentations${details?'?details=1':''}`);
+  if(fermentationRequest!==fermentationRequestSequence||(sequence!==null&&sequence!==refreshSequence))return data;
   fermentationsCache=data.items||[];
   activeFermentation=data.active;
   if(activeFermentation)justFinishedFermentation=null;
@@ -301,6 +304,7 @@ function showPage(name,writeHistory=true){
   const selectedView=valid==='camera'||(valid==='settings'&&currentUiMode()==='advanced')?'more':valid;
   document.querySelectorAll(`[data-mode-nav="${currentUiMode()}"]`).forEach(button=>{const selected=button.dataset.view===selectedView;button.classList.toggle('is-active',selected);if(selected)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});
   if(valid==='fermentations'&&currentUiMode()==='simple')document.querySelector('[data-fermentation-tab="archive"]')?.click();
+  if(valid==='fermentations')void refreshFermentation(null,true);
   if(writeHistory)history.replaceState(null,'',`#${valid}`);
   if(valid==='home')drawChart(chartAmbientRows);
   if(valid==='fermenter'&&fermenterHistoryCache.readings.length)drawFermenterChart(fermenterHistoryCache.readings,fermenterHistoryCache.actions,Number($('fermenter-form').elements.target_c.value));
@@ -792,7 +796,27 @@ $('simple-fermentation-form').addEventListener('submit',async event=>{
   $('wizard-feedback').textContent='Iniciant fermentació…';await createFermentation(payload,$('wizard-feedback'),form);
 });
 $('fermentation-form').addEventListener('submit',async event=>{event.preventDefault();const form=event.currentTarget,payload=Object.fromEntries(new FormData(form));payload.camera_enabled=form.elements.camera_enabled.checked;await createFermentation(payload,$('session-status'),form);});
-$('simple-finish-button').addEventListener('click',async()=>{if(!activeFermentation||!window.confirm('Vols finalitzar aquesta fermentació?'))return;try{await json(`/api/fermentations/${activeFermentation.id}/end`,{method:'POST'});await refresh();}catch(error){window.alert(`No s’ha pogut finalitzar. ${error.message}`);}});
+async function finishFermentation(button){
+  const current=activeFermentation;
+  if(!current||button.disabled)return;
+  button.disabled=true;
+  try{
+    const finished=await json(`/api/fermentations/${current.id}/end`,{method:'POST'});
+    if(!finished?.ended_at)throw new Error('El servidor no ha confirmat la data de finalització.');
+    activeFermentation=null;
+    justFinishedFermentation=finished;
+    const index=fermentationsCache.findIndex(item=>String(item.id)===String(finished.id));
+    if(index>=0)fermentationsCache[index]={...fermentationsCache[index],...finished};
+    else fermentationsCache.unshift(finished);
+    $('simple-finish-feedback').textContent='Fermentació finalitzada. Les dades i fotografies es conserven.';
+    renderFermentations();
+    // Completion is already committed. Refresh dashboard data independently so a
+    // slow history/chart request cannot turn a successful close into a false error.
+    void refresh();
+  }catch(error){window.alert(`No s’ha pogut confirmar la finalització. ${error.message}`);}
+  finally{button.disabled=false;}
+}
+$('simple-finish-button').addEventListener('click',()=>{if(activeFermentation&&window.confirm('Vols finalitzar aquesta fermentació?'))void finishFermentation($('simple-finish-button'));});
 async function loadSimplePhotos(){
   return refreshSimplePhotos(true);
 }
@@ -841,7 +865,7 @@ $('photo-fullscreen-next').addEventListener('click',()=>void stepSimplePhoto(1))
 $('photo-fullscreen-timeline').addEventListener('input',event=>chooseSimplePhotoAt(event.currentTarget.value));
 $('photo-fullscreen-dialog').addEventListener('click',event=>{if(event.target===$('photo-fullscreen-dialog'))$('photo-fullscreen-dialog').close();});
 for(const eventName of ['gesturestart','gesturechange'])document.addEventListener(eventName,event=>event.preventDefault(),{passive:false});
-$('end-fermentation').addEventListener('click',async()=>{if(!activeFermentation||!window.confirm('Finalitzar aquesta fermentació?'))return;try{await json(`/api/fermentations/${activeFermentation.id}/end`,{method:'POST'});await refresh();}catch(error){window.alert(error.message);}});
+$('end-fermentation').addEventListener('click',()=>{if(activeFermentation&&window.confirm('Finalitzar aquesta fermentació?'))void finishFermentation($('end-fermentation'));});
 $('simple-view-summary').addEventListener('click',()=>showPage('fermentations'));
 $('simple-note-button').addEventListener('click',()=>{$('simple-note-form').reset();$('simple-note-feedback').textContent='';$('simple-note-dialog').showModal();});
 $('simple-note-dialog').querySelectorAll('[data-note-close]').forEach(button=>button.addEventListener('click',()=>$('simple-note-dialog').close()));
@@ -1089,7 +1113,7 @@ async function refresh() {
   try {
     const [state,readings,monitoring,fermenter,fermenterHistoryData,fermentationData]=await Promise.all([
       json('/api/state'),json(`/api/readings?hours=${rangeHours}`),json('/api/monitoring'),json('/api/fermenter'),
-      json(`/api/fermenter/history?hours=${rangeHours}`),refreshFermentation(requestSequence)
+      json(`/api/fermenter/history?hours=${rangeHours}`),refreshFermentation(requestSequence,location.hash==='#fermentations')
     ]);
     if(!PanettoneCameraState.isLatestRequest(requestSequence,refreshSequence))return;
     readingsCache=readings;

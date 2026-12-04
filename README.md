@@ -1,4 +1,6 @@
-# Panettone Lab v0.17.7
+# Panettone Lab v0.17.8
+
+v0.17.8 fa que finalitzar una fermentació sigui immediat i independent de la càrrega de l’historial. El refresc habitual només consulta les dades resum; fotografies, esdeveniments i espai ocupat es carreguen quan s’obre l’historial. La notificació de finalització ja no bloqueja la confirmació. No modifica les dades existents ni el control tèrmic. [Notes v0.17.8](docs/v0.17.8.md).
 
 v0.17.7 posa la creu de tancament petita a dalt a la dreta de la foto ampliada, manté els botons per canviar de foto a baix a la dreta amb el mateix estil que la vista normal, deixa només el dia i l’hora a la llegenda de la gràfica i simplifica el peu de pàgina. No modifica API, dades, SQLite ni control tèrmic. [Notes v0.17.7](docs/v0.17.7.md).
 

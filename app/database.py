@@ -2,6 +2,7 @@ import os
 import json
 import sqlite3
 import time
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -419,12 +420,22 @@ def end_fermentation(fermentation_id):
         row = db.execute("SELECT * FROM fermentations WHERE id=?", (fermentation_id,)).fetchone()
         result = dict(row) if row else None
     if result and result.get("ended_at") == ended_at:
-        try:
-            from .push import enqueue
-            enqueue("fermentation", "Fermentació finalitzada", f"La fermentació #{fermentation_id} ha finalitzat.", f"fermentation-end:{fermentation_id}")
-        except Exception:
-            pass
+        # Notification enqueueing performs another SQLite write. Keep it outside
+        # the user's completion request so database contention cannot delay the
+        # committed session close; the normal outbox worker still delivers it.
+        threading.Thread(target=_enqueue_fermentation_end, args=(fermentation_id,),
+                         name="fermentation-end-notification", daemon=True).start()
     return result
+
+
+def _enqueue_fermentation_end(fermentation_id):
+    try:
+        from .push import enqueue
+        enqueue("fermentation", "Fermentació finalitzada",
+                f"La fermentació #{fermentation_id} ha finalitzat.",
+                f"fermentation-end:{fermentation_id}")
+    except Exception:
+        pass
 
 
 def add_event(fields):
