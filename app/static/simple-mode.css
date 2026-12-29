@@ -354,3 +354,8 @@
   :root[data-ui-mode="simple"] .app-shell,
   :root[data-ui-mode="advanced"] .app-shell { padding-bottom:calc(46px + env(safe-area-inset-bottom)); }
 }
+
+.chart-window { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin:8px 0; }
+.chart-window .range-select { display:flex; align-items:center; gap:10px; font-size:13px; }
+.chart-window select { min-width:0; color:inherit; background:transparent; border:1px solid var(--line); border-radius:10px; padding:0 10px; }
+#growth-summary { flex:1 1 210px; font-size:13px; line-height:1.5; margin:0; color:var(--ink); }

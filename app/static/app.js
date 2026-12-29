@@ -18,7 +18,6 @@ let fermentationRequestSequence = 0;
 let readingsCache = [];
 let chartAmbientRows = [];
 let chartProbeRows = [];
-let probeReadingsCache = [];
 let lastKnownProbeReading = null;
 let lastKnownReading = null;
 let lastKnownPhoto = null;
@@ -162,14 +161,29 @@ function updateChartSessionOptions(){
   if(chartSessionId!=='active'&&!fermentationsCache.some(item=>String(item.id)===String(chartSessionId)))chartSessionId='active';
   select.value=chartSessionId;
 }
+function renderGrowthSummary(points,session,pending){
+  const summary=window.PanettoneChartState.growthSummary(points,session);
+  const el=$('growth-summary');
+  const facts=summary.hits.map(hit=>`×${hit.target} als ${durationBetween(session.started_at,new Date(hit.time).toISOString())}`);
+  if(pending)facts.push('Analitzant fotos…');
+  else if(summary.estimate){
+    const {target,time}=summary.estimate;
+    const hour=new Date(time).toLocaleTimeString('ca-ES',{hour:'2-digit',minute:'2-digit'});
+    facts.push(`×${target} cap a les ${hour} (estimació si es manté el ritme)`);
+  }else if(!session.ended_at && summary.hits.length<2 && summary.count)facts.push('Sense previsió fiable');
+  el.textContent=facts.length?'Alçada · sessió completa · '+facts.join(' · '):'';
+  el.hidden=!facts.length;
+}
+
 async function refreshUnifiedChart(){
+  $('growth-summary').hidden=true;
   const request=++chartRefreshSequence,session=chartSession(),range=$('range').value;
   chartGrowthRows=[];chartAmbientRows=[];chartProbeRows=[];chartSessionDomain=null;chartCursorTime=null;
   chartTooltipPinned=false;$('chart-tooltip-content').textContent='Carregant dades…';
   if(!session){drawChart([]);$('chart-empty').textContent='Selecciona una fermentació per veure’n l’evolució.';$('chart-tooltip-content').textContent='Encara no hi ha cap fermentació per consultar.';return;}
   const start=session.started_at,end=session.ended_at||new Date().toISOString();
-  const sessionStart=Date.parse(start),sessionEnd=Date.parse(end);
-  const visibleStart=range==='fermentation'?start:new Date(Math.max(sessionStart,Date.now()-Number(range)*3600000)).toISOString();
+  const sessionEnd=Date.parse(end);
+  const visibleStart=new Date(window.PanettoneChartState.rangeStart(session,range,sessionEnd)).toISOString();
   chartSessionDomain=range==='fermentation'?session:null;
   const growthRequest=json(`/api/growth/sequence?fermentation_id=${encodeURIComponent(session.id)}`)
     .then(data=>({data})).catch(error=>({error}));
@@ -188,11 +202,12 @@ async function refreshUnifiedChart(){
   if(growthResult.error){if(growthResult.error.message!=='Sessió caducada')console.warn('No s’ha pogut actualitzar el creixement del gràfic',growthResult.error);}
   else{
     chartGrowthRows=window.PanettoneChartState.growthPoints(growthResult.data.frames||[]);
+    renderGrowthSummary(chartGrowthRows,session,growthResult.data.pending);
     const low=Date.parse(visibleStart),high=sessionEnd;
     chartGrowthRows=chartGrowthRows.filter(point=>Date.parse(point.captured_at)>=low&&Date.parse(point.captured_at)<=high);
   }
   drawChart(chartAmbientRows);
-  if(lastChartPoints.length)showChartTooltipTime(Math.max(...lastChartPoints.map(point=>Date.parse(point.row.captured_at))));
+  if(lastChartPoints.length)showChartTooltipTime(latestChartTime());
   else $('chart-tooltip-content').textContent='Encara no hi ha dades per a aquesta fermentació.';
 }
 
@@ -426,10 +441,10 @@ function drawChart(rows) {
   $('chart-empty').style.display=hasData?'none':'grid';
   renderChartTable(ambientTemp,doughTemp,humidity,growth);
   if(!hasData){lastChartDomain=[0,1];return;}
-  const bounds=(values,pad,fallback)=>values.length?[Math.floor(Math.min(...values)-pad),Math.ceil(Math.max(...values)+pad)]:fallback;
+  const bounds=(values,pad,fallback)=>values.length?[Math.floor(values.reduce((a,b)=>Math.min(a,b))-pad),Math.ceil(values.reduce((a,b)=>Math.max(a,b))+pad)]:fallback;
   const [tMin,tMax]=bounds(temperatures,1,[0,1]),[hMin,hMax]=bounds(humidities,5,[0,1]);
   const times=all.map(row=>Date.parse(row.captured_at));
-  const [first,last]=chartSessionDomain?[sessionStart,sessionEnd]:[Math.min(...times),Math.max(...times)];
+  const [first,last]=chartSessionDomain?[sessionStart,sessionEnd]:[times[0],times.at(-1)];
   lastChartDomain=[first,last];
   lastChartPoints=[...ambientTemp.map(row=>({series:'Cambra',row,key:'temperature_c',unit:'°C'})),...doughTemp.map(row=>({series:'Massa',row,key:'temperature_c',unit:'°C'})),...humidity.map(row=>({series:'Humitat',row,key:'humidity_rh',unit:'%'})),...growth.map(row=>({series:'Creixement',row,key:'factor',unit:'×'}))];
   const plot=(value,min,max)=>max===min?.5:(value-min)/(max-min);
@@ -442,7 +457,7 @@ function drawChart(rows) {
   }
   if(!temperatures.length)ctx.fillText('Sense °C',0,p.t-4);
   if(!humidities.length)ctx.fillText('Sense %',w-p.r+2,p.t-4);
-  const growthMin=1,growthMax=Math.max(3,Math.ceil(Math.max(...growth.map(row=>row.factor),1)));
+  const growthMin=1,growthMax=Math.max(3,Math.ceil(growth.reduce((a,row)=>Math.max(a,row.factor),1)));
   if(growth.length){ctx.fillStyle=cssToken('--chart-growth','#8056a8');for(let i=0;i<3;i++){const factor=growthMax-(growthMax-growthMin)*i/2,y=p.t+(h-p.t-p.b)*i/2;ctx.fillText(`×${factor.toFixed(0)}`,w-p.r-36,y+3);}}
   const series=(data,key,min,max,color)=>{
     ctx.strokeStyle=color;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let started=false,previous=null;
@@ -475,12 +490,12 @@ function drawChart(rows) {
 document.querySelectorAll('[data-chart-series]').forEach(button=>button.addEventListener('click',()=>{
   const key=button.dataset.chartSeries;chartSeriesVisible[key]=!chartSeriesVisible[key];
   button.setAttribute('aria-pressed',String(chartSeriesVisible[key]));button.classList.toggle('is-muted',!chartSeriesVisible[key]);drawChart(chartAmbientRows);
-  if(lastChartPoints.length)showChartTooltipTime(chartCursorTime??Math.max(...lastChartPoints.map(point=>Date.parse(point.row.captured_at))));
+  if(lastChartPoints.length)showChartTooltipTime(chartCursorTime??latestChartTime());
   else $('chart-tooltip-content').textContent='Activa una sèrie per consultar-ne els valors.';
 }));
 $('chart').addEventListener('pointermove',event=>{if(event.pointerType==='touch'){chartTooltipPinned=true;showChartTooltipAt(event,true);}else showChartTooltipAt(event,false);});
 $('chart').addEventListener('pointerdown',event=>{chartTooltipPinned=event.pointerType==='touch';showChartTooltipAt(event,true);});
-$('chart').addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Escape'].includes(event.key))return;event.preventDefault();if(event.key==='Escape'){chartTooltipPinned=false;const latest=lastChartPoints.length?Math.max(...lastChartPoints.map(point=>Date.parse(point.row.captured_at))):null;if(latest!==null)showChartTooltipTime(latest);return;}if(!lastChartPoints.length)return;chartKeyboardTime=chartKeyboardTime??lastChartDomain[0];chartKeyboardTime=Math.max(lastChartDomain[0],Math.min(lastChartDomain[1],chartKeyboardTime+(event.key==='ArrowRight'?60000:-60000)));chartTooltipPinned=true;showChartTooltipTime(chartKeyboardTime,true);});
+$('chart').addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Escape'].includes(event.key))return;event.preventDefault();if(event.key==='Escape'){chartTooltipPinned=false;const latest=lastChartPoints.length?latestChartTime():null;if(latest!==null)showChartTooltipTime(latest);return;}if(!lastChartPoints.length)return;chartKeyboardTime=chartKeyboardTime??lastChartDomain[0];chartKeyboardTime=Math.max(lastChartDomain[0],Math.min(lastChartDomain[1],chartKeyboardTime+(event.key==='ArrowRight'?60000:-60000)));chartTooltipPinned=true;showChartTooltipTime(chartKeyboardTime,true);});
 function showChartTooltipAt(event,syncPhoto){const rect=$('chart').getBoundingClientRect(),ratio=Math.max(0,Math.min(1,(event.clientX-rect.left-48)/(rect.width-48-58)));showChartTooltipTime(lastChartDomain[0]+(lastChartDomain[1]-lastChartDomain[0])*ratio,syncPhoto);}
 function showChartTooltipTime(target,syncPhoto=false){
   if(!lastChartPoints.length)return;
@@ -502,6 +517,10 @@ function showChartTooltipTime(target,syncPhoto=false){
   drawChart(chartAmbientRows);
 }
 
+function latestChartTime(){
+  return lastChartPoints.reduce((latest,p)=>Math.max(latest,Date.parse(p.row.captured_at)),-Infinity);
+}
+
 function renderChartTable(ambientTemp,doughTemp,humidity,growth=[]){
   const body=$('chart-data-body'),points=[];
   for(const [label,rows,key,unit] of [['Cambra',ambientTemp,'temperature_c','°C'],['Massa',doughTemp,'temperature_c','°C'],['Humitat relativa',humidity,'humidity_rh','%'],['Creixement',growth,'factor','×']]){
@@ -521,20 +540,20 @@ async function refreshProbe(){
   const sequence=++probeRefreshSequence;
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
   try{
-    const rangeValue=$('range').value,selected=chartSession();
-    const start=selected?Math.max(Date.parse(selected.started_at),rangeValue==='fermentation'?Date.parse(selected.started_at):Date.now()-Number(rangeValue)*3600000):null;
-    const rangeUrl=selected
-      ?`/api/probe/readings?start=${encodeURIComponent(new Date(start).toISOString())}&end=${encodeURIComponent(selected.ended_at||new Date().toISOString())}&fermentation_id=${encodeURIComponent(selected.id)}`
-      :`/api/probe/readings?hours=${rangeValue==='fermentation'?24:rangeValue}`;
-    const [status,rows]=await Promise.all([json('/api/probe',{signal:controller.signal}),json(rangeUrl,{signal:controller.signal})]);
+    // A historical chart selection must never replace the live probe reading.
+    const status=await json('/api/probe',{signal:controller.signal});
     if(sequence!==probeRefreshSequence)return;
-    probeReadingsCache=rows;
-    const validProbe=[...rows].reverse().find(row=>row.sensor_ok&&row.temperature_c!==null&&Number.isFinite(Number(row.temperature_c)));
-    if(validProbe)lastKnownProbeReading=validProbe;
-    if(status.valid&&Number.isFinite(Number(status.temperature_c)))lastKnownProbeReading={temperature_c:Number(status.temperature_c),captured_at:status.last_attempt_at};
+    const valid=status.valid && status.temperature_c!=null && Number.isFinite(Number(status.temperature_c));
+    if(valid){
+      lastKnownProbeReading={temperature_c:Number(status.temperature_c),captured_at:status.last_attempt_at};
+    }else if(!lastKnownProbeReading){
+      const rows=await json('/api/probe/readings?hours=24',{signal:controller.signal});
+      if(sequence!==probeRefreshSequence)return;
+      lastKnownProbeReading=rows.reverse().find(row=>row.sensor_ok && row.temperature_c!=null && Number.isFinite(Number(row.temperature_c)))||null;
+    }
     renderProbeTemperature(lastKnownProbeReading?.temperature_c??null);
     $('dough-temperature-status').textContent=lastKnownProbeReading
-      ?`${status.valid?'Darrera lectura':'Darrera lectura vàlida'} · ${fmtTime(lastKnownProbeReading.captured_at)} · ${ageText(lastKnownProbeReading.captured_at)}${status.valid?'':` · ${probeLabels[status.state]||'sonda sense actualitzar'}`}`
+      ?`${valid?'Darrera lectura':'Darrera lectura vàlida'} · ${fmtTime(lastKnownProbeReading.captured_at)} · ${ageText(lastKnownProbeReading.captured_at)}${valid?'':` · ${probeLabels[status.state]||'sonda sense actualitzar'}`}`
       :(probeLabels[status.state]||'Sonda no disponible');
     if(!$('probe-form').dataset.dirty){$('probe-enabled').checked=status.config.enabled;$('probe-url').value=status.config.url;}
     $('probe-config-status').textContent=status.config.token_configured?'Token de lectura configurat al servidor':'Cal configurar DOUGH_PROBE_TOKEN al servidor';
@@ -1109,7 +1128,7 @@ async function refresh() {
   void refreshProbe();
   const requestSequence=++refreshSequence;
   const previousActiveId=activeFermentation?.id??null;
-  const rangeHours=$('range').value==='fermentation'?24:$('range').value;
+  const rangeHours=24; // The chart window must not change live device history.
   try {
     const [state,readings,monitoring,fermenter,fermenterHistoryData,fermentationData]=await Promise.all([
       json('/api/state'),json(`/api/readings?hours=${rangeHours}`),json('/api/monitoring'),json('/api/fermenter'),
@@ -1128,7 +1147,7 @@ async function refresh() {
     if(photo?.camera_ok&&photo.filename)lastKnownPhoto=photo;
     renderCameraFreshness(lastKnownPhoto,monitoring);
     await refreshUnifiedChart();
-    if((currentUiMode()==='simple'&&location.hash!=='#fermentations'&&location.hash!=='#settings')||$('range').value==='fermentation')void refreshSimplePhotos();
+    void refreshSimplePhotos();
     lastDashboardRefreshAt=new Date();$('dashboard-refresh').textContent=`Consulta completada · ${lastDashboardRefreshAt.toLocaleTimeString('ca-ES',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`;$('dashboard-feedback').hidden=true;
     if(location.hash==='#camera')void refreshCamera();
     lastMonitoringState=monitoring;
@@ -1209,7 +1228,7 @@ $('camera-fermentation').addEventListener('change',event=>selectCameraFermentati
 $('photo-latest').addEventListener('click',()=>{if(!photoLibrary.length)return;stopPlayback();finalPinned=false;playbackEndId=null;selectPhoto(photoLibrary.at(-1).id,{manual:false});});
 
 $('range').addEventListener('change',()=>void refreshUnifiedChart());
-$('chart-session').addEventListener('change',event=>{chartSessionId=event.currentTarget.value;void refreshUnifiedChart();});
+$('chart-session').addEventListener('change',event=>{chartSessionId=event.currentTarget.value;void refreshUnifiedChart();void refreshSimplePhotos();});
 $('photo-sampling').addEventListener('change',()=>renderPhotoLibrary(allPhotos));
 $('timelapse-speed').addEventListener('change',()=>{if(timelapseTimer){stopPlayback();playTimelapse();}});
 let timer;
