@@ -1,4 +1,6 @@
-# Panettone Lab v0.18.0
+# Panettone Lab v0.19.0
+
+v0.19.0 afegeix un pont MCP opcional per consultar dades, anotar/iniciar/finalitzar fermentacions i simular ordres tèrmiques. El pont només usa l'API interna autenticada, requereix credencials separades i es publica a loopback. També evita el zoom automàtic de Safari a iOS en enfocar els camps d'inici de sessió i manté el zoom manual. No s'ha desplegat ni s'ha activat control real de la manta. [Detall i límits MCP](docs/mcp.md).
 
 v0.18.0 incorpora fites d’alçada, una previsió orientativa de duplicació i triplicació i intervals per revisar les últimes hores de cada fermentació. Separa la temperatura actual de la sonda de les lectures històriques. [Notes v0.18.0](docs/v0.18.0.md).
 
@@ -116,7 +118,10 @@ Amb `latest`, GitOps pot detectar un commit abans que GitHub Actions acabi de pu
 | `PHOTO_INTERVAL_SECONDS` | `120` | Període de captura |
 | `AUTH_USERNAME`, `AUTH_PASSWORD` | obligatori | Protecció del dashboard |
 | `APP_SECRET_KEY` | obligatori | Signatura de sessió, mínim 32 caràcters |
-| `READONLY_API_TOKEN` | buit | Token Bearer independent de només lectura; buit desactiva `/api/v1` |
+| `READONLY_API_TOKEN` | buit | Token Bearer independent de només lectura; buit desactiva les rutes de consulta `/api/v1` |
+| `FERMENTATION_WRITE_API_TOKEN` | buit | Credencial separada per a notes, mesures i cicle de fermentació via MCP |
+| `THERMAL_SIMULATION_API_TOKEN` | buit | Credencial separada per consultar i simular ordres tèrmiques; no acciona el Shelly |
+| `MCP_INGRESS_TOKEN` | buit | Bearer token separat per entrar al pont MCP local |
 | `SESSION_COOKIE_SECURE` | `false` | Activa-ho darrere d’HTTPS |
 | `CONTAINER_PLATFORM` | `linux/arm64` | Plataforma d’imatge; Pi 4 per defecte, usa `linux/amd64` en un host Intel/AMD |
 | `WEBPUSH_VAPID_PUBLIC_KEY`, `WEBPUSH_VAPID_PRIVATE_KEY`, `WEBPUSH_SUBJECT` | buit | Claus de Web Push opcionals; guarda la privada només a Portainer |
@@ -132,6 +137,10 @@ Amb `latest`, GitOps pot detectar un commit abans que GitHub Actions acabi de pu
 - L'especificació està a [openapi.yaml](openapi.yaml). `/api/v1/export?start=2026-10-16T20:00:00%2B02:00&end=2026-10-17T09:00:00%2B02:00` permet baixar un interval concret amb el token configurat.
 - Les lectures anteriors a una sessió explícita resten sense sessió associada; no s'assignen retrospectivament per preservar els fets registrats.
 - Per analitzar ara les dades des de qualsevol conversa, adjunta el ZIP exportat. ChatGPT no pot consultar una API REST privada només perquè existeixi. Per a consulta directa cal un adaptador MCP de només lectura i un Secure MCP Tunnel cap a aquesta xarxa privada, configurats dins d'un espai/compte ChatGPT compatible. El túnel necessita credencials de plataforma i manté una connexió sortint cap a OpenAI; no s'ha iniciat ni configurat en aquest canvi. No cal obrir ports del router ni exposar la càmera o SQLite.
+- El perfil optatiu `mcp` executa `app.mcp_server` com a pont MCP Streamable HTTP (SDK Python MCP 2.x). Només publica `127.0.0.1:8765` al host i parla amb l'API interna autenticada; no llegeix SQLite, no accedeix directament a la càmera o al Shelly i no és accessible des de la LAN. Activa'l només després de configurar quatre tokens aleatoris, independents i de 32 caràcters o més: ingress (`MCP_INGRESS_TOKEN`), lectura (`READONLY_API_TOKEN`), escriptura (`FERMENTATION_WRITE_API_TOKEN`) i simulació (`THERMAL_SIMULATION_API_TOKEN`). Les operacions de fermentació demanen `confirmed=true`; la simulació no persisteix ordres ni contacta amb el Shelly. Per executar-lo: `docker compose --profile mcp up -d mcp-bridge`.
+- El pont no instal·la ni inicia el Secure MCP Tunnel. Cal configurar al dispositiu/túnel admès un túnel cap a `http://127.0.0.1:8765/mcp` i configurar-hi `MCP_INGRESS_TOKEN` com a Bearer; ChatGPT admet selecció d'un Secure MCP Tunnel a la pantalla de connexió d'un servidor personalitzat, subjecte al pla i permisos del compte. Mantén el túnel sortint, sense publicar aquest port a la LAN/Internet ni obrir ports del router. La disponibilitat exacta de l'opció s'ha de confirmar al compte ChatGPT abans de producció.
+- El token de lectura només pot consultar. El d'escriptura només pot iniciar/finalitzar fermentacions i afegir notes o mesures (pH/temperatura de massa); no modifica períodes ni fotos. La credencial tèrmica només pot llegir l'estat i simular. No hi ha cap eina MCP que accioni l'escalfador. La creació repetida d'una fermentació no és idempotent perquè no s'afegeix cap esquema/taula d'idempotència; si ja hi ha una fermentació activa, el servidor rebutja la segona petició. Finalitzar una fermentació existent és repetible sense crear un segon esdeveniment final.
+- Detall de l'arquitectura, les eines i els límits: [docs/mcp.md](docs/mcp.md).
 - El volum `panettone_lab_data` conté `panettone.db` i `photos/`.
 
 Les fallades de dispositius es desen com a mostres d’estat amb l’error i no aturen els altres cicles. Els intervals parteixen en iniciar el contenidor i tornen a començar després d’un reinici.

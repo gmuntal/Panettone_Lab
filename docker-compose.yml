@@ -17,6 +17,8 @@ services:
       AUTH_USERNAME: "${AUTH_USERNAME:?Set AUTH_USERNAME in the stack}"
       AUTH_PASSWORD: "${AUTH_PASSWORD:?Set AUTH_PASSWORD in the stack}"
       READONLY_API_TOKEN: "${READONLY_API_TOKEN:-}"
+      FERMENTATION_WRITE_API_TOKEN: "${FERMENTATION_WRITE_API_TOKEN:-}"
+      THERMAL_SIMULATION_API_TOKEN: "${THERMAL_SIMULATION_API_TOKEN:-}"
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-false}"
       CAMERA_RTSP_URL: "${CAMERA_RTSP_URL:-rtsp://10.85.3.237:554/stream1}"
       CAMERA_USERNAME: "${CAMERA_USERNAME:-}"
@@ -60,6 +62,42 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+
+  mcp-bridge:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; assert requests.post('http://127.0.0.1:8000/mcp', timeout=3).status_code == 401"]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    profiles: ["mcp"]
+    image: ${GHCR_IMAGE:-ghcr.io/OWNER/panettone-lab}:${IMAGE_TAG:-latest}
+    pull_policy: always
+    platform: ${CONTAINER_PLATFORM:-linux/arm64}
+    command: ["python", "-m", "app.mcp_server"]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      panettone-lab:
+        condition: service_healthy
+    environment:
+      MCP_API_BASE_URL: http://panettone-lab:8080
+      MCP_READ_TOKEN: "${READONLY_API_TOKEN:-}"
+      MCP_WRITE_TOKEN: "${FERMENTATION_WRITE_API_TOKEN:-}"
+      MCP_CONTROL_TOKEN: "${THERMAL_SIMULATION_API_TOKEN:-}"
+      MCP_INGRESS_TOKEN: "${MCP_INGRESS_TOKEN:-}"
+    # Only the local Secure MCP Tunnel agent on this Pi can reach the bridge.
+    # No LAN or public interface is published.
+    ports:
+      - "127.0.0.1:${MCP_BIND_PORT:-8765}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=unconfined
+    cap_drop:
+      - ALL
 
 volumes:
   panettone_data:

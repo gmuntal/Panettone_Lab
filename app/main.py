@@ -5,6 +5,7 @@ import tempfile
 import threading
 import hmac
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from collections import deque
 import time
@@ -33,7 +34,7 @@ from . import push
 from . import archiving
 from . import probe
 
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.19.0"
 log = logging.getLogger(__name__)
 _api_rate_lock = threading.Lock()
 _api_rate_windows = {}
@@ -52,7 +53,7 @@ def create_app(start_background=False):
     @app.after_request
     def log_api_access(response):
         if request.path.startswith("/api/v1/"):
-            log.info("readonly_api method=%s path=%s status=%s remote=%s",
+            log.info("scoped_api method=%s path=%s status=%s remote=%s",
                      request.method, request.path, response.status_code, request.remote_addr or "unknown")
             response.headers["Cache-Control"] = "no-store"
         if request.path == "/api/growth/sequence":
@@ -72,12 +73,17 @@ def create_app(start_background=False):
         return wrapped
 
     def readonly_api_required(fn):
+        return scoped_api_required("readonly_api_token", "consulta", fn)
+
+    def scoped_api_required(setting_name, scope, fn=None):
+        if fn is None:
+            return lambda actual_fn: scoped_api_required(setting_name, scope, actual_fn)
         @wraps(fn)
         def wrapped(*args, **kwargs):
-            token = settings.readonly_api_token
+            token = getattr(settings, setting_name, "")
             supplied = request.headers.get("Authorization", "")
             if not token or not supplied.startswith("Bearer ") or not hmac.compare_digest(supplied[7:], token):
-                return jsonify({"error": "credencial de consulta invàlida o no configurada"}), 401
+                return jsonify({"error": f"credencial de {scope} invàlida o no configurada"}), 401
             now = time.monotonic(); key = request.remote_addr or "unknown"
             with _api_rate_lock:
                 window = _api_rate_windows.setdefault(key, deque())
@@ -454,10 +460,14 @@ def create_app(start_background=False):
         value = payload.get(key)
         if value in (None, ""):
             return None
+        if isinstance(value, bool):
+            abort(400, description=f"{key} ha de ser numèric")
         try:
             number = float(value)
         except (TypeError, ValueError):
             abort(400, description=f"{key} ha de ser numèric")
+        if not math.isfinite(number):
+            abort(400, description=f"{key} ha de ser finit")
         if minimum is not None and number < minimum or maximum is not None and number > maximum:
             abort(400, description=f"{key} fora de rang")
         return number
@@ -598,6 +608,7 @@ def create_app(start_background=False):
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 409
         set_monitoring_active(True)
+        log.info("mcp_action action=start_fermentation fermentation_id=%s result=created", result["id"])
         return jsonify(result), 201
 
     def parse_period_value(value, field):
@@ -697,8 +708,8 @@ def create_app(start_background=False):
         }
         return jsonify(add_event(fields)), 201
 
-    # Read-only, bearer-token API designed for a future MCP bridge. The token is
-    # independent from browser login and can never authorize control operations.
+    # Scoped bearer-token API. Read, fermentation-write, and thermal-simulation
+    # credentials are intentionally independent; simulation never contacts Shelly.
     @app.get("/api/v1/status")
     @readonly_api_required
     def v1_status():
@@ -868,6 +879,131 @@ def create_app(start_background=False):
         response.headers["X-Panettone-Readings"] = str(metadata["counts"]["reading_records"])
         response.headers["X-Panettone-Photos"] = str(metadata["counts"]["photo_files_exported"])
         return response
+
+    def confirmed_mutation(payload):
+        if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+            return False
+        return True
+
+    @app.post("/api/v1/fermentations")
+    @scoped_api_required("fermentation_write_api_token", "escriptura de fermentació")
+    def v1_start_fermentation():
+        payload = request.get_json(silent=True)
+        if not confirmed_mutation(payload):
+            return jsonify({"error": "cal confirmació explícita per iniciar la fermentació"}), 400
+        fields = {
+            "starter_mass_g": optional_number(payload, "starter_mass_g", 0, 100000),
+            "flour_g": optional_number(payload, "flour_g", 0, 100000),
+            "water_g": optional_number(payload, "water_g", 0, 100000),
+            "flour_type": str(payload.get("flour_type", ""))[:120] or None,
+            "hydration_pct": optional_number(payload, "hydration_pct", 0, 500),
+            "initial_ph": optional_number(payload, "initial_ph", 0, 14),
+            "initial_dough_temp_c": optional_number(payload, "initial_dough_temp_c", -20, 100),
+            "target_fermenter_temp_c": optional_number(payload, "target_fermenter_temp_c", -20, 100),
+            "notes": str(payload.get("notes", ""))[:2000] or None,
+            "camera_enabled": payload.get("camera_enabled", True),
+        }
+        if not isinstance(fields["camera_enabled"], bool):
+            return jsonify({"error": "camera_enabled ha de ser booleà"}), 400
+        try:
+            result = start_fermentation(fields)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
+        set_monitoring_active(True)
+        log.info("mcp_action action=start_fermentation fermentation_id=%s result=created", result["id"])
+        return jsonify(result), 201
+
+    @app.post("/api/v1/fermentations/<int:fermentation_id>/events")
+    @scoped_api_required("fermentation_write_api_token", "escriptura de fermentació")
+    def v1_add_fermentation_event(fermentation_id):
+        payload = request.get_json(silent=True)
+        if not confirmed_mutation(payload):
+            return jsonify({"error": "cal confirmació explícita per afegir o modificar dades"}), 400
+        event_type = payload.get("event_type") if isinstance(payload, dict) else None
+        if event_type not in {"manual_note", "ph_measurement", "dough_temperature"}:
+            return jsonify({"error": "event_type admès: manual_note, ph_measurement o dough_temperature"}), 400
+        if not read_rows("SELECT id FROM fermentations WHERE id=?", (fermentation_id,)):
+            return jsonify({"error": "fermentació no trobada"}), 404
+        fields = {
+            "fermentation_id": fermentation_id,
+            "event_type": event_type,
+            "ph": optional_number(payload, "ph", 0, 14),
+            "dough_temp_c": optional_number(payload, "dough_temp_c", -20, 100),
+            "details": str(payload.get("details", ""))[:2000] or None,
+        }
+        if event_type == "manual_note" and not fields["details"]:
+            return jsonify({"error": "la nota no pot estar buida"}), 400
+        if event_type == "ph_measurement" and fields["ph"] is None:
+            return jsonify({"error": "cal indicar una mesura de pH vàlida"}), 400
+        if event_type == "dough_temperature" and fields["dough_temp_c"] is None:
+            return jsonify({"error": "cal indicar una temperatura de massa vàlida"}), 400
+        result = add_event(fields)
+        log.info("mcp_action action=add_event fermentation_id=%s event_id=%s type=%s result=created",
+                 fermentation_id, result["id"], event_type)
+        return jsonify(result), 201
+
+    @app.post("/api/v1/fermentations/<int:fermentation_id>/end")
+    @scoped_api_required("fermentation_write_api_token", "escriptura de fermentació")
+    def v1_end_fermentation(fermentation_id):
+        payload = request.get_json(silent=True)
+        if not confirmed_mutation(payload):
+            return jsonify({"error": "cal confirmació explícita per finalitzar la fermentació"}), 400
+        result = end_fermentation(fermentation_id)
+        if result:
+            log.info("mcp_action action=finish_fermentation fermentation_id=%s result=finished_or_already_finished",
+                     fermentation_id)
+        return (jsonify(result), 200) if result else (jsonify({"error": "fermentació no trobada"}), 404)
+
+    @app.get("/api/v1/control/simulation")
+    @scoped_api_required("thermal_simulation_api_token", "simulació tèrmica")
+    def v1_control_simulation_state():
+        state = get_fermenter_state(history_limit=0)
+        return jsonify({"simulation_only": True,
+                        "real_control_enabled": state["real_output_control_enabled"],
+                        "config": state["config"], "runtime": state["runtime"],
+                        "schedule": state["schedule"],
+                        "protection_flags_verified": False,
+                        "physical_safety_verified": False})
+
+    @app.post("/api/v1/control/simulation")
+    @scoped_api_required("thermal_simulation_api_token", "simulació tèrmica")
+    def v1_simulate_control_command():
+        from .fermenter import decide_simulated_output
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) - {"mode", "target_c", "manual_on", "confirmed"}:
+            return jsonify({"accepted": False, "reason": "ordre invàlida"}), 400
+        state = get_fermenter_state(history_limit=0)
+        config, runtime = dict(state["config"]), dict(state["runtime"])
+        if "mode" in payload:
+            if payload["mode"] not in ("automatic", "manual", "stopped"):
+                return jsonify({"accepted": False, "reason": "mode no vàlid"}), 400
+            config["mode"] = payload["mode"]
+        if "target_c" in payload:
+            target = optional_number(payload, "target_c", 15, 30)
+            if target is None:
+                return jsonify({"accepted": False, "reason": "consigna fora del rang 15–30 °C"}), 400
+            config["target_c"] = target
+        if "manual_on" in payload:
+            if not isinstance(payload["manual_on"], bool):
+                return jsonify({"accepted": False, "reason": "manual_on ha de ser booleà"}), 400
+            config["manual_on"] = payload["manual_on"]
+            if payload["manual_on"]:
+                config["mode"] = "manual"
+        output, reason, lockout = decide_simulated_output(
+            config, runtime, runtime.get("temperature_c"),
+            bool(runtime.get("sensor_fresh")),
+        )
+        confirmed = payload.get("confirmed") is True
+        if output and not confirmed:
+            log.info("mcp_action action=simulate_heater result=rejected_confirmation_required")
+            return jsonify({"accepted": False, "simulated_output": "on",
+                            "reason": "l’ordre escalfaria: cal confirmació explícita",
+                            "simulation_only": True, "real_output_sent": False}), 200
+        return jsonify({"accepted": True, "simulated_output": "on" if output else "off",
+                        "reason": reason, "lockout": lockout,
+                        "simulation_only": True, "real_output_sent": False,
+                        "temperature_c": runtime.get("temperature_c"),
+                        "sensor_fresh": bool(runtime.get("sensor_fresh"))}), 200
 
     @app.get("/api/growth/sequence")
     @login_required

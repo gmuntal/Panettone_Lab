@@ -13,6 +13,8 @@ class AppTests(unittest.TestCase):
         os.environ["AUTH_USERNAME"] = "tester"
         os.environ["AUTH_PASSWORD"] = "correct-horse-battery-staple"
         os.environ["READONLY_API_TOKEN"] = "read-only-token-with-enough-entropy-for-tests"
+        os.environ["FERMENTATION_WRITE_API_TOKEN"] = "write-token-with-enough-entropy-for-tests-0001"
+        os.environ["THERMAL_SIMULATION_API_TOKEN"] = "control-token-with-enough-entropy-for-tests-0001"
         os.environ["DATA_DIR"] = self.temp.name
         os.environ["DATABASE_PATH"] = os.path.join(self.temp.name, "test.db")
         os.environ["PHOTO_DIR"] = os.path.join(self.temp.name, "photos")
@@ -24,7 +26,9 @@ class AppTests(unittest.TestCase):
                                    app_secret_key=os.environ["APP_SECRET_KEY"],
                                    auth_username=os.environ["AUTH_USERNAME"],
                                    auth_password=os.environ["AUTH_PASSWORD"],
-                                   readonly_api_token=os.environ["READONLY_API_TOKEN"])
+                                   readonly_api_token=os.environ["READONLY_API_TOKEN"],
+                                   fermentation_write_api_token=os.environ["FERMENTATION_WRITE_API_TOKEN"],
+                                   thermal_simulation_api_token=os.environ["THERMAL_SIMULATION_API_TOKEN"])
         database.settings = config.settings
         from app import main
         main.settings = config.settings
@@ -68,6 +72,73 @@ class AppTests(unittest.TestCase):
     def test_dashboard_and_api_require_login(self):
         self.assertEqual(self.client.get("/").status_code, 302)
         self.assertEqual(self.client.get("/api/state").status_code, 401)
+
+    def test_scoped_api_tokens_separate_reads_and_fermentation_writes(self):
+        from app.database import connect
+        read = {"Authorization": f"Bearer {os.environ['READONLY_API_TOKEN']}"}
+        write = {"Authorization": f"Bearer {os.environ['FERMENTATION_WRITE_API_TOKEN']}"}
+        self.assertEqual(self.client.get("/api/v1/status", headers=read).status_code, 200)
+        self.assertEqual(self.client.post("/api/v1/fermentations", headers=read,
+                                          json={"confirmed": True}).status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/status", headers=write).status_code, 401)
+        self.assertEqual(self.client.post("/api/v1/fermentations", headers=write,
+                                          json={}).status_code, 400)
+        started = self.client.post("/api/v1/fermentations", headers=write,
+                                   json={"confirmed": True, "notes": "prova MCP"})
+        self.assertEqual(started.status_code, 201)
+        fermentation_id = started.json["id"]
+        note = self.client.post(f"/api/v1/fermentations/{fermentation_id}/events", headers=write,
+                                json={"confirmed": True, "event_type": "manual_note",
+                                      "details": "nota de prova"})
+        self.assertEqual(note.status_code, 201)
+        invalid_measure = self.client.post(f"/api/v1/fermentations/{fermentation_id}/events", headers=write,
+                                           json={"confirmed": True, "event_type": "ph_measurement", "ph": 18})
+        self.assertEqual(invalid_measure.status_code, 400)
+        measure = self.client.post(f"/api/v1/fermentations/{fermentation_id}/events", headers=write,
+                                   json={"confirmed": True, "event_type": "dough_temperature",
+                                         "dough_temp_c": 26.4})
+        self.assertEqual(measure.status_code, 201)
+        refused_end = self.client.post(f"/api/v1/fermentations/{fermentation_id}/end", headers=write,
+                                       json={"confirmed": False})
+        self.assertEqual(refused_end.status_code, 400)
+        ended = self.client.post(f"/api/v1/fermentations/{fermentation_id}/end", headers=write,
+                                 json={"confirmed": True})
+        self.assertEqual(ended.status_code, 200)
+        ended_again = self.client.post(f"/api/v1/fermentations/{fermentation_id}/end", headers=write,
+                                       json={"confirmed": True})
+        self.assertEqual(ended_again.status_code, 200)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE fermentation_id=? AND event_type='fermentation_end'",
+                                        (fermentation_id,)).fetchone()[0], 1)
+
+    def test_control_token_only_simulates_and_never_calls_shelly(self):
+        from datetime import datetime, timezone
+        from app.database import connect
+        control = {"Authorization": f"Bearer {os.environ['THERMAL_SIMULATION_API_TOKEN']}"}
+        read = {"Authorization": f"Bearer {os.environ['READONLY_API_TOKEN']}"}
+        write = {"Authorization": f"Bearer {os.environ['FERMENTATION_WRITE_API_TOKEN']}"}
+        self.assertEqual(self.client.get("/api/v1/control/simulation", headers=read).status_code, 401)
+        self.assertEqual(self.client.post("/api/v1/control/simulation", headers=write,
+                                          json={"mode": "stopped"}).status_code, 401)
+        with connect() as db:
+            db.execute("UPDATE fermenter_runtime SET observed_at=?,temperature_c=25,sensor_ok=1,simulated_heater_on=0 WHERE id=1",
+                       (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+            db.execute("UPDATE fermenter_settings SET mode='stopped' WHERE id=1")
+        from app import devices
+        with patch.object(devices, "set_shelly_heater_output") as physical_command:
+            response = self.client.post("/api/v1/control/simulation", headers=control,
+                                        json={"mode": "manual", "manual_on": True,
+                                              "confirmed": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["simulation_only"])
+        self.assertFalse(response.json["real_output_sent"])
+        self.assertEqual(response.json["simulated_output"], "on")
+        physical_command.assert_not_called()
+        with connect() as db:
+            runtime = dict(db.execute("SELECT * FROM fermenter_runtime WHERE id=1").fetchone())
+            config = dict(db.execute("SELECT * FROM fermenter_settings WHERE id=1").fetchone())
+        self.assertEqual(runtime["simulated_heater_on"], 0)
+        self.assertEqual(config["mode"], "stopped")
 
     def test_long_fermentation_close_is_independent_of_history_photo_scan(self):
         from app.database import add_photo, add_reading, connect, start_fermentation

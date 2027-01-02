@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
-  title: Panettone Lab read-only API
-  version: 0.4.0
+  title: Panettone Lab API
+  version: 0.5.0
   description: >-
-    API exclusivament de consulta. Les marques de temps de les respostes són UTC ISO 8601.
-    Les fotografies s'entreguen com a originals JPEG. Les credencials s'envien com a Bearer token.
+    API amb credencials independents per a consulta, escriptura de fermentacions
+    i simulació tèrmica. Cap endpoint API acciona el Shelly. Timestamps UTC ISO 8601.
 servers:
   - url: http://raspberry-pi:8088
 security:
@@ -95,6 +95,27 @@ paths:
         - {$ref: '#/components/parameters/offset'}
       responses:
         '200': {description: Fermentacions paginades}
+    post:
+      security: [{FermentationWriteBearer: []}]
+      summary: Inicia una fermentació després de confirmació explícita
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmed]
+              properties:
+                confirmed: {type: boolean, const: true}
+                notes: {type: string, maxLength: 2000}
+                starter_mass_g: {type: number, minimum: 0, maximum: 100000}
+                flour_g: {type: number, minimum: 0, maximum: 100000}
+                water_g: {type: number, minimum: 0, maximum: 100000}
+                camera_enabled: {type: boolean, default: true}
+      responses:
+        '201': {description: Fermentació iniciada}
+        '400': {description: Dades o confirmació invàlides}
+        '409': {description: Ja hi ha una fermentació activa}
   /api/v1/fermentations/{fermentation_id}:
     get:
       summary: Detalls i esdeveniments d'una fermentació
@@ -103,6 +124,68 @@ paths:
       responses:
         '200': {description: Fermentació amb recomptes i esdeveniments}
         '404': {description: Fermentació no trobada}
+  /api/v1/fermentations/{fermentation_id}/events:
+    post:
+      security: [{FermentationWriteBearer: []}]
+      summary: Afegeix una nota, una mesura de pH o temperatura de massa
+      parameters:
+        - {name: fermentation_id, in: path, required: true, schema: {type: integer, minimum: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event_type, confirmed]
+              properties:
+                event_type: {type: string, enum: [manual_note, ph_measurement, dough_temperature]}
+                confirmed: {type: boolean, const: true}
+                details: {type: string, maxLength: 2000}
+                ph: {type: number, minimum: 0, maximum: 14}
+                dough_temp_c: {type: number, minimum: -20, maximum: 100}
+      responses:
+        '201': {description: Esdeveniment registrat}
+        '400': {description: Dades o confirmació invàlides}
+        '404': {description: Fermentació no trobada}
+  /api/v1/fermentations/{fermentation_id}/end:
+    post:
+      security: [{FermentationWriteBearer: []}]
+      summary: Finalitza una fermentació després de confirmació explícita
+      parameters:
+        - {name: fermentation_id, in: path, required: true, schema: {type: integer, minimum: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [confirmed], properties: {confirmed: {type: boolean, const: true}}}
+      responses:
+        '200': {description: Fermentació finalitzada; crides repetides no creen cap esdeveniment extra}
+        '400': {description: Falta confirmació explícita}
+        '404': {description: Fermentació no trobada}
+  /api/v1/control/simulation:
+    get:
+      security: [{ThermalSimulationBearer: []}]
+      summary: Estat del controlador tèrmic, sense connexió directa al Shelly
+      responses:
+        '200': {description: Estat i dades de simulació}
+    post:
+      security: [{ThermalSimulationBearer: []}]
+      summary: Simula una ordre i retorna acceptació o bloqueig
+      description: No persisteix cap canvi ni envia ordres físiques. Un resultat que escalfaria necessita confirmed=true.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: {type: string, enum: [automatic, manual, stopped]}
+                target_c: {type: number, minimum: 15, maximum: 30}
+                manual_on: {type: boolean}
+                confirmed: {type: boolean}
+      responses:
+        '200': {description: Ordre hipotètica acceptada o rebutjada}
+        '400': {description: Ordre o consigna invàlida}
   /api/v1/fermentations/{fermentation_id}/export:
     get:
       summary: Exporta una fermentació registrada en un ZIP
@@ -130,6 +213,14 @@ components:
       type: http
       scheme: bearer
       bearerFormat: Token
+    FermentationWriteBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: Fermentation write token
+    ThermalSimulationBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: Simulation-only token
   parameters:
     start:
       name: start
