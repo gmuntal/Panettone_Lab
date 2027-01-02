@@ -1,4 +1,6 @@
-# Panettone Lab v0.18.0
+# Panettone Lab v0.18.1
+
+v0.18.1 evita el zoom automàtic de Safari a iOS quan es seleccionen els camps d’accés, mantenint el zoom manual. [Notes v0.18.1](docs/v0.18.1.md).
 
 v0.18.0 incorpora fites d’alçada, una previsió orientativa de duplicació i triplicació i intervals per revisar les últimes hores de cada fermentació. Separa la temperatura actual de la sonda de les lectures històriques. [Notes v0.18.0](docs/v0.18.0.md).
 
